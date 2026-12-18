@@ -1,0 +1,19 @@
+{
+  "seller_name": [],
+  "buyer_name": [],
+  "bigha": null,
+  "biswa": null,
+  "khasra_number": [],
+  "selling_price": null,
+  "sale_deed_date": null,
+  "circle_rate_per_area": {
+    "amount": null,
+    "unit": null
+  },
+  "circle_rate_amount": null,
+  "consideration_amount": null,
+  "buyer_address": null,
+  "village": null,
+  "property_address": null,
+  "intended_land_use": null
+}
