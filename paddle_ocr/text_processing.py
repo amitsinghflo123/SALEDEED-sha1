@@ -76,26 +76,96 @@ def value_items(lines):
     return items
 
 
-def pair(groups, i):
-    """Pair a trailing run of known labels in groups[i] with values in the next blocks.
+def fits(label, value):
+    """Cheap check that a value can belong to a label: amounts look like money,
+    dates and numbers contain digits. Text labels accept any text."""
+    k = key(label)
+    if "amount" in k or "price" in k or k == "stampdutypaid":
+        amount = re.sub(r"\s*\(.*\)\s*$", "", value.strip())  # drop "(... only)"
+        return bool(re.fullmatch(r"(rs\.?\s*)?[\d,]+(\.\d+)?\s*(/-)?", amount, re.I))
+    if "date" in k or "rate" in k or k.endswith("no"):
+        return bool(re.search(r"\d", value))
+    return True
 
-    Returns (prefix_lines, rows, blocks_used) only when the value count matches
-    the label count exactly. Otherwise the text stays as the model wrote it.
+
+def is_text_label(label):
+    k = key(label)
+    return not ("amount" in k or "price" in k or "date" in k or "rate" in k
+                or k.endswith("no") or k == "stampdutypaid")
+
+
+def label_run(block):
+    """Index range of the first run of 3+ consecutive known labels, or None."""
+    i = 0
+    while i < len(block):
+        j = i
+        while j < len(block) and is_label(block[j]):
+            j += 1
+        if j - i >= 3:
+            return i, j
+        i = j + 1
+    return None
+
+
+def assign(labels, items):
+    """Give each label its value. When there are more value lines than labels,
+    a long line of a text label may continue on the next line (a wrapped
+    address). Accept only if exactly one assignment fits; otherwise None."""
+    extra = len(items) - len(labels)
+    if extra < 0 or extra > 2:
+        return None
+    widest = max(len(item[0]) for item in items)
+    found = []
+
+    def walk(li, vi, left, rows):
+        if li == len(labels):
+            if vi == len(items) and left == 0:
+                found.append(list(rows))
+            return
+        label = labels[li]
+        if vi >= len(items) or is_label(items[vi][0]):
+            return
+        if not fits(label, items[vi][0]):
+            return
+        value = list(items[vi])
+        walk(li + 1, vi + 1, left, rows + [(label, value)])
+        # Absorb following lines only for a text label whose line is long
+        # enough to have wrapped.
+        take = value
+        for n in range(1, left + 1):
+            if (not is_text_label(label) or vi + n >= len(items)
+                    or len(items[vi + n - 1][0]) < 0.8 * widest):
+                break
+            take = take[:1] and [take[0] + " " + items[vi + n][0]] + take[1:] + items[vi + n][1:]
+            walk(li + 1, vi + n + 1, left - n, rows + [(label, take)])
+
+    walk(0, 0, extra, [])
+    return found[0] if len(found) == 1 else None
+
+
+def pair(groups, i):
+    """Pair a run of known labels in groups[i] with the values that follow it,
+    in the same block or the next blocks.
+
+    Returns (prefix_lines, rows, blocks_used) only when every label gets
+    exactly one value (see assign). Otherwise the text stays as the model
+    wrote it.
     """
     block = groups[i]
-    run = 0
-    while run < len(block) and is_label(block[-1 - run]):
-        run += 1
-    if run < 3:
+    found = label_run(block)
+    if not found:
         return None
-    labels = [l.strip() for l in block[-run:]]
-    items, j = [], i + 1
-    while j < len(groups) and len(items) < run:
+    start, end = found
+    labels = [l.strip() for l in block[start:end]]
+    items = value_items(block[end:]) if end < len(block) else []
+    j = i + 1
+    while j < len(groups) and len(items) < len(labels):
         items += value_items(groups[j])
         j += 1
-    if len(items) != run or any(is_label(v[0]) for v in items):
+    rows = assign(labels, items)
+    if rows is None:
         return None
-    return block[:-run], list(zip(labels, items)), j - i
+    return block[:start], rows, j - i
 
 
 def inline_rows(block):

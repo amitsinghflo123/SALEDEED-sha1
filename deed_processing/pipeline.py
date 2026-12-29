@@ -1,167 +1,98 @@
-"""One combined request per ten new pages, followed by targeted verification."""
-import hashlib
+"""Run sequential OpenAI batches, save checkpoints and write the merged reports.
+
+A resumed run rebuilds its context by replaying saved answers through the
+same merger as fresh responses. Only missing batches call the API.
+"""
 import json
-from collections import Counter
-from pathlib import Path
 
-from .pages import BATCH_SIZE, OVERLAP, batches, entries, read_pages, save
-from .schemas import Batch, empty_deed
-from .transactions import context, rebuild
+from .config import BATCH_SIZE, OVERLAP, batch_settings, model_label
+from langsmith import trace, traceable
+from openai import APIError
 
-def fingerprint(pages, model):
-    digest = hashlib.sha256(json.dumps([model, pages], ensure_ascii=False).encode())
-    for path in sorted(Path(__file__).parent.glob("*.py")):
-        digest.update(path.read_bytes())
-    return digest.hexdigest()
-
-
-def request_batch(request, payload, diagnostics=None):
-    """Match by page ID, never by position. Context pages cannot change the ledger."""
-    expected = [p["page"] for p in payload["targets"]]
-    payload["required_decision_pages"] = expected
-    result = Batch.model_validate(request(payload))
-    received = [d.page for d in result.decisions]
-    counts = Counter(received)
-    missing = [n for n in expected if not counts[n]]
-    duplicates = [n for n in expected if counts[n] > 1]
-    extra = sorted(set(received) - set(expected))
-    if received != expected and diagnostics is not None:
-        diagnostics.append(dict(mode=payload["mode"], expected=expected, received=received,
-                                missing=missing, duplicates=duplicates, extra=extra))
-    if payload["mode"] != "verify" and (missing or duplicates or extra):
-        raise ValueError(f"Invalid batch coverage: missing={missing}, duplicates={duplicates}, extra={extra}")
-    unique = {d.page: d for d in result.decisions if counts[d.page] == 1}
-    return [unique[n] for n in expected if n in unique]
+from .client import open_client, request_structured
+from .context import build_payload
+from .merger import merge_deeds
+from .pages import fresh_folder, read_pages, save, windows
+from .prompts import ROLLING_PROMPT
+from .reports import write_report
+from .schemas import Rolling
 
 
-def make_payload(pages, previous, targets, decisions):
-    return dict(mode="joint", previous_pages=entries(pages, previous), targets=entries(pages, targets),
-                active_json=context(decisions, pages), empty_field_template=empty_deed())
-
-
-def verify(request, pages, decisions, issues, checkpoint, diagnostics):
-    """Only revisit flagged decisions. Keep context pages read-only."""
-    numbers = list(pages)
-    for i in range(0, len(numbers), BATCH_SIZE):
-        targets = [n for n in numbers[i:i+BATCH_SIZE] if n in issues]
-        if not targets:
-            continue
-        start = numbers.index(targets[0])
-        stop = numbers.index(targets[-1])+1
-        payload = make_payload(pages, numbers[max(0,start-OVERLAP):start], targets, decisions[:start])
-        extra = [n for n in numbers[start:stop+OVERLAP] if n not in targets]
-        payload.update(mode="verify", issues={str(n): issues[n] for n in targets},
-                       prior_decisions=[d.model_dump() for d in decisions[start:stop] if d.page in targets],
-                       context_only=[dict(page=n, ocr=pages[n]) for n in extra])
-        corrections = request_batch(request, payload, diagnostics)
-        revised = list(decisions)
-        for item in corrections:
-            index = numbers.index(item.page)
-            old = decisions[index]
-            before = {(c.field, c.value) for c in old.claims}
-            after = {(c.field, c.value) for c in item.claims}
-            if before - after:
-                item.review.append("Verification removed or changed claims. Check original batch evidence.")
-            revised[index] = item
-        rebuild(revised, pages)
-        decisions[:] = revised
-        accepted = [d.page for d in corrections]
-        checkpoint(accepted)
-        if accepted != targets:
-            pending = sorted(set(targets) - set(accepted))
-            print(f"Missing or duplicate verification decisions for pages {pending}. Kept pending.")
-        print(f"Checked {len(accepted)} of {len(targets)} verification targets", flush=True)
-
-
-def export(folder, pages, decisions, model):
-    groups, held, issues = rebuild(decisions, pages)
-    if [d.page for d in decisions] != list(pages):
-        raise ValueError("Not all input pages processed")
-    missing = sorted(set(range(1, max(pages)+1))-set(pages))
-    final = folder/"final"
-    final.mkdir(exist_ok=True)
-    summary, evidence, ready, candidates = [], {}, [], []
-    for group in groups:
-        name, nums = group["deed_id"], group["pages"]
-        provisional = group["provisional"]
-        destination = folder/"provisional" if provisional else final
-        destination.mkdir(exist_ok=True)
-        save(destination/f"{name}.json", group["fields"])
-        if provisional:
-            candidates.append(group["fields"])
+def run_batches(pages, call, done=(), size=BATCH_SIZE, overlap_size=OVERLAP):
+    """Process each window and return the accumulated deeds with the last decisions.
+    done holds answers already saved by an interrupted run: they are reused in
+    order, so the state is rebuilt exactly and only later batches are sent."""
+    previous = {}
+    for i, (overlap, targets) in enumerate(windows(list(pages), size, overlap_size), 1):
+        if i <= len(done):
+            answer = done[i - 1]
         else:
-            ready.append(group["fields"])
-        text = "".join(f"--- ORIGINAL PAGE {n} ---\n{pages[n]}\n\n" for n in nums)
-        (folder/f"{name}.txt").write_bytes(text.encode())
-        summary.append(dict(deed_id=name, start_page=nums[0], end_page=nums[-1],
-                            assigned_pages=nums, requires_review=group["requires_review"],
-                            boundary_source="model",
-                            provisional=provisional, output_file=f"{destination.name}/{name}.json"))
-        evidence[name] = [dict(page=r["page"], **r["claim"].model_dump()) for r in group["evidence"]]
-    save(folder/"split_review.json", dict(issues=issues, evidence=evidence,
-                                          decisions=[d.model_dump() for d in decisions]))
-    save(folder/"gis_ready.json", ready)
-    if candidates:
-        save(folder/"provisional.json", candidates)
-    if not ready:
-        print(f"REVIEW REQUIRED: no exportable deeds. {len(candidates)} provisional, "
-              f"{len(held)} held pages. Inspect split_review.json.")
-    save(folder/"deeds_split.json", dict(model=model, total_input_pages=len(pages),
-         total_detected_deeds=len(groups), deeds=summary, unassigned_pages=held,
-         exported_deeds=len(ready), provisional_deeds=len(candidates),
-         missing_pages=missing, requires_review=bool(issues or missing or held or not groups)))
+            payload = build_payload(pages, targets, overlap, previous.get("deeds", []))
+            answer = call(f"batch_{i:02}", ROLLING_PROMPT, payload, Rolling).model_dump()
+        previous = dict(answer, deeds=merge_deeds(previous.get("deeds", []), answer["deeds"],
+                                                  read_before=targets[0] - 1))
+    return previous
 
 
-def run(source, folder, model, request, resume=False):
+def load_saved(folder, pages, overlap_size=OVERLAP):
+    """Read batch_01, batch_02 ... from an interrupted run, in order, and check
+    that each one decided exactly the pages its batch covers in this input.
+    The batch size is taken from batch_01, so a run started with another size
+    is resumed with its own size. Returns (answers, total batches, size)."""
+    first = folder/"batch_01.json"
+    if not first.exists():
+        raise SystemExit(f"No saved batch_01.json in {folder}. Nothing to resume.")
+    size = len(json.loads(first.read_text(encoding="utf-8")).get("page_decisions", [])) or BATCH_SIZE
+    plan = list(windows(list(pages), size, min(overlap_size, size - 1)))
+    done = []
+    for i, (_, targets) in enumerate(plan, 1):
+        path = folder/f"batch_{i:02}.json"
+        if not path.exists():
+            break
+        answer = Rolling.model_validate(json.loads(path.read_text(encoding="utf-8"))).model_dump()
+        if [d["page"] for d in answer["page_decisions"]] != targets:
+            raise SystemExit(f"{path.name} does not match pages {targets[0]}-{targets[-1]} of this "
+                             "input folder. Use the same --input-dir as the interrupted run.")
+        done.append(answer)
+    return done, len(plan), size
+
+
+@traceable(name="sale_deed_run")
+def run_fresh(source, base, resume=None):
+    """Start or resume a run and return the directory containing both reports."""
     pages = read_pages(source)
-    signature = fingerprint(pages, model)
-    path = folder/"checkpoint.json"
-    folder.mkdir(parents=True, exist_ok=True)
-    state = dict(signature=signature, decisions=[], verified=[], original_batches=[])
+    size, overlap = batch_settings()
+    done, total = ((), None)
     if resume:
-        state = json.loads(path.read_text(encoding="utf-8"))
-        if state["signature"] != signature:
-            raise ValueError("Input, model or code changed. Use a new output directory.")
-    elif any(folder.iterdir()):
-        raise ValueError("Choose an empty output directory or use --resume")
-    decisions = Batch.model_validate({"decisions": state["decisions"]}).decisions
-    if [d.page for d in decisions] != list(pages)[:len(decisions)]:
-        raise ValueError("Checkpoint does not match input order")
-    diagnostics = state.setdefault("coverage_diagnostics", [])
+        done, total, size = load_saved(resume, pages, overlap)
+        overlap = min(overlap, size - 1)
+    model, client = open_client()
+    label = f"{model_label(model)}, {size}-page batches, {overlap} overlap"
+    with client:
+        folder = resume or fresh_folder(base)
+        if resume:
+            print(f"Resuming {folder}: batch_01-batch_{len(done):02} reused, "
+                  f"{total - len(done)} of {total} batches left. Model {label}.", flush=True)
+        else:
+            print(f"Starting {label} on {len(pages)} pages. Output: {folder}", flush=True)
 
-    def checkpoint(verified):
-        state["active_json"] = context(decisions, pages)
-        state["decisions"] = [d.model_dump() for d in decisions]
-        state["verified"].extend(verified)
-        save(path, state)
+        def call(name, instructions, payload, schema):
+            print(f"Requesting {name}", flush=True)
+            try:
+                with trace(name, run_type="chain"):  # one LangSmith step per batch
+                    result = request_structured(client, model, instructions, payload, schema)
+            except APIError as error:
+                cause = type(error.__cause__).__name__ if error.__cause__ else error.code
+                raise SystemExit(f"{name}: {type(error).__name__} ({cause}). No retry. "
+                                 f"Saved responses remain in {folder}.") from None
+            except ValueError as error:
+                raise SystemExit(f"{name}: incomplete or invalid response. "
+                                 f"Saved responses remain in {folder}.") from error
+            save(folder/f"{name}.json", result.model_dump())
+            print(f"Saved {name}", flush=True)
+            return result
 
-    if not resume:
-        checkpoint([])
-    for previous, targets in batches(list(pages)):
-        if decisions and targets[-1] <= decisions[-1].page:
-            continue
-        payload = make_payload(pages, previous, targets, decisions)
-        try:
-            block = request_batch(request, payload, diagnostics)
-        except ValueError:
-            checkpoint([])
-            raise
-        decisions.extend(block)
-        state["original_batches"].append([d.model_dump() for d in block])
-        checkpoint([])
-        print(f"Validated {len(decisions)} of {len(pages)} input pages", flush=True)
-
-    if "verification_plan" not in state:
-        _, _, issues = rebuild(decisions, pages)
-        state["verification_plan"] = {str(n): notes for n, notes in issues.items()}
-        checkpoint([])
-    pending = {int(n): notes for n, notes in state["verification_plan"].items()
-               if int(n) not in state["verified"]}
-    verify(request, pages, decisions, pending, checkpoint, diagnostics)
-    remaining = sorted(set(pending) - set(state["verified"]))
-    if remaining:
-        print(f"Verification incomplete for {remaining}. Checkpoint saved. "
-              "Review coverage_diagnostics before resuming. No final files published.")
-        return folder
-    export(folder, pages, decisions, model)
+        last = run_batches(pages, call, done, size, overlap)
+        write_report(folder, source.name, label, len(pages), last, last_page=max(pages),
+                     pages=pages)
     return folder

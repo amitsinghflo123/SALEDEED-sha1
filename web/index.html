@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sale deed viewer</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --line:#e2e5ea; --text:#1d2330; --muted:#6b7280;
+          --accent:#2563eb; --accent-soft:#e8efff; --warn:#b45309; --warn-soft:#fff4e5;
+          --bad:#b91c1c; --bad-soft:#fdecec; --ok:#047857; --ok-soft:#e7f6ef; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); }
+  header { background:var(--card); border-bottom:1px solid var(--line); padding:12px 24px; display:flex; align-items:center; gap:32px; position:sticky; top:0; z-index:5; }
+  header h1 { font-size:17px; margin:0; }
+  nav button { background:none; border:none; padding:8px 14px; font:inherit; color:var(--muted); cursor:pointer; border-radius:6px; }
+  nav button.active { background:var(--accent-soft); color:var(--accent); font-weight:600; }
+  main { max-width:1280px; margin:0 auto; padding:20px 24px 120px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin-bottom:16px; }
+  .card h2 { font-size:15px; margin:0 0 12px; }
+  .row { display:flex; flex-wrap:wrap; gap:12px; align-items:end; }
+  label.field { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
+  select, input[type=text] { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:#fff; min-width:160px; }
+  button.primary, button.plain { font:inherit; padding:7px 14px; border-radius:6px; cursor:pointer; border:1px solid var(--accent); }
+  button.primary { background:var(--accent); color:#fff; }
+  button.primary:disabled { opacity:.45; cursor:not-allowed; }
+  button.plain { background:#fff; color:var(--accent); }
+  .muted { color:var(--muted); }
+  .split { display:grid; grid-template-columns:200px 1fr; gap:16px; min-height:420px; }
+  .split3 { display:grid; grid-template-columns:150px 1fr 1fr; gap:14px; min-height:420px; }
+  .scan { border:1px solid var(--line); border-radius:8px; background:#fbfbfc; max-height:70vh; overflow:auto; padding:6px; }
+  .scan img { width:100%; display:block; }
+  #pdf-frame { width:100%; height:75vh; border:1px solid var(--line); border-radius:8px; margin-top:8px; }
+  .pagelist { border:1px solid var(--line); border-radius:8px; overflow:auto; max-height:70vh; }
+  .pagelist button { display:flex; justify-content:space-between; width:100%; border:none; border-bottom:1px solid var(--line); background:#fff; padding:7px 10px; font:inherit; cursor:pointer; text-align:left; }
+  .pagelist button.active { background:var(--accent-soft); color:var(--accent); font-weight:600; }
+  pre.text { margin:0; white-space:pre-wrap; word-break:break-word; font:13px/1.55 Consolas, "Cascadia Mono", monospace; background:#fbfbfc; border:1px solid var(--line); border-radius:8px; padding:14px; max-height:70vh; overflow:auto; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; }
+  .chip { display:inline-flex; align-items:center; gap:4px; border:1px solid var(--line); border-radius:999px; padding:3px 10px; background:#fff; font-size:12px; cursor:pointer; user-select:none; }
+  .chip.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .chip.warn { border-color:var(--warn); }
+  .badge { display:inline-block; border-radius:999px; padding:1px 8px; font-size:11px; font-weight:600; }
+  .badge.warn { background:var(--warn-soft); color:var(--warn); }
+  .badge.bad { background:var(--bad-soft); color:var(--bad); }
+  .badge.ok { background:var(--ok-soft); color:var(--ok); }
+  .badge.info { background:var(--accent-soft); color:var(--accent); }
+  .upload { display:flex; align-items:end; gap:12px; flex-wrap:wrap; padding-bottom:12px; margin-bottom:12px; border-bottom:1px dashed var(--line); }
+  .consent { background:var(--warn-soft); border:1px solid #f3d9b1; border-radius:8px; padding:10px 12px; margin:12px 0; display:flex; gap:8px; align-items:flex-start; }
+  .stats { display:flex; flex-wrap:wrap; gap:10px; }
+  .stat { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 16px; min-width:120px; }
+  .stat b { display:block; font-size:20px; }
+  .stat span { font-size:12px; color:var(--muted); }
+  .deed { border-left:4px solid var(--accent); }
+  .summary { font-size:15px; margin:4px 0 12px; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:10px; margin-bottom:16px; }
+  .tile { text-align:left; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; cursor:pointer; font:inherit; }
+  .tile:hover { border-color:var(--accent); }
+  .tile.active { border:2px solid var(--accent); background:var(--accent-soft); }
+  .tile-title { font-weight:700; font-size:16px; color:var(--accent); }
+  .tile-sub { color:var(--muted); font-size:12px; }
+  .tile-money { font-weight:600; margin-top:6px; }
+  .tile-check { font-size:12px; margin-top:4px; }
+  .tile-check.warn { color:var(--warn); } .tile-check.ok { color:var(--ok); }
+  .parties { display:grid; grid-template-columns:1fr auto 1fr; gap:12px; align-items:stretch; margin:12px 0 4px; }
+  .arrow { align-self:center; font-size:26px; color:var(--muted); }
+  .group { margin-top:8px; }
+  .facts { display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:10px; }
+  .fact { background:#fafbfc; border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .fact.big { background:var(--accent-soft); border-color:#cfdcff; }
+  .fact.big .fact-value { font-size:15px; font-weight:600; }
+  .fact-label { font-size:12px; color:var(--muted); margin-bottom:2px; }
+  .fact-value { word-break:break-word; }
+  .page-note { background:var(--warn-soft); border:1px solid #f3d9b1; border-radius:8px; padding:8px 12px; margin-bottom:12px; white-space:normal; }
+  .check-box { background:var(--warn-soft); border:1px solid #f3d9b1; border-radius:8px; padding:4px 14px 10px; margin-top:16px; }
+  .ok-box { background:var(--ok-soft); color:var(--ok); border-radius:8px; padding:10px 14px; margin-top:16px; }
+  details.tech { margin-top:14px; } details.tech summary { cursor:pointer; color:var(--muted); }
+  .deed-head { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; margin-bottom:8px; }
+  .deed-head h2 { font-size:18px; margin:0; color:var(--accent); }
+  .why { background:var(--accent-soft); border-radius:8px; padding:8px 12px; margin:8px 0 12px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1.4fr; gap:16px; }
+  table { border-collapse:collapse; width:100%; }
+  th, td { text-align:left; vertical-align:top; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { width:38%; color:var(--muted); font-weight:500; font-size:12px; }
+  td .item { display:block; }
+  .empty { color:#a1a7b3; }
+  h3 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:14px 0 6px; }
+  ul.list { margin:0; padding-left:18px; }
+  .conflict { border:1px solid #f3d9b1; background:var(--warn-soft); border-radius:8px; padding:8px 12px; margin-bottom:8px; }
+  #jobbar { position:fixed; left:0; right:0; bottom:0; background:#111827; color:#e5e7eb; z-index:10; }
+  #jobbar .top { display:flex; align-items:center; gap:12px; padding:8px 24px; cursor:pointer; }
+  #jobbar pre { margin:0; max-height:220px; overflow:auto; padding:8px 24px 12px; font:12px/1.45 Consolas, monospace; white-space:pre-wrap; display:none; }
+  #jobbar.open pre { display:block; }
+  #jobbar button { background:#374151; color:#fff; border:none; border-radius:5px; padding:4px 10px; cursor:pointer; font:inherit; font-size:12px; }
+  @media (max-width:900px) { .grid2, .split, .split3, .parties { grid-template-columns:1fr; } .arrow { display:none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Sale deed viewer</h1>
+  <nav>
+    <button data-tab="ocr" class="active">1 · OCR pages</button>
+    <button data-tab="send">2 · Send to OpenAI</button>
+    <button data-tab="results">3 · Results</button>
+  </nav>
+</header>
+
+<main>
+  <!-- 1. OCR -->
+  <section id="tab-ocr">
+    <div class="card">
+      <h2>Run OCR on a PDF</h2>
+      <div class="upload">
+        <label class="field">Upload a new PDF (saved in input/)
+          <input type="file" id="ocr-file" accept=".pdf,application/pdf"></label>
+        <span id="ocr-upload-msg" class="muted"></span>
+      </div>
+      <div class="row">
+        <label class="field">OCR model
+          <select id="ocr-engine">
+            <option value="paddle">PaddleOCR-VL 1.5</option>
+            <option value="glm">GLM-OCR 0.9B</option>
+            <option value="qwen">Qwen3-VL 2B</option>
+          </select></label>
+        <label class="field">PDF (from input/)<select id="ocr-pdf"></select></label>
+        <label class="field">Pages<input type="text" id="ocr-pages" placeholder="all, or 1-10, or 6,18,20"></label>
+        <label class="field">DPI<select id="ocr-dpi"></select></label>
+        <button class="primary" id="ocr-start">Start OCR</button>
+      </div>
+      <p class="muted">Runs locally with Ollama. Progress shows in the bar at the bottom.
+        <button class="plain" id="pdf-toggle" style="margin-left:8px">View PDF</button></p>
+      <div id="pdf-box" hidden>
+        <iframe id="pdf-frame" title="PDF viewer"></iframe>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Read OCR pages</h2>
+      <div class="row" style="margin-bottom:12px">
+        <label class="field">OCR model
+          <select id="browse-engine">
+            <option value="paddle">PaddleOCR-VL 1.5</option>
+            <option value="glm">GLM-OCR 0.9B</option>
+            <option value="qwen">Qwen3-VL 2B</option>
+          </select></label>
+        <label class="field">Page folder<select id="browse-folder"></select></label>
+      </div>
+      <div class="split3">
+        <div class="pagelist" id="browse-list"></div>
+        <div class="scan" id="browse-scan"><span class="muted">The scanned page shows here.</span></div>
+        <pre class="text" id="browse-text"><span class="muted">Choose a folder, then a page.</span></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. Send to OpenAI -->
+  <section id="tab-send" hidden>
+    <div class="card">
+      <h2>Choose the OCR pages to send</h2>
+      <div class="row" style="margin-bottom:12px">
+        <label class="field">OCR model
+          <select id="send-engine">
+            <option value="paddle">PaddleOCR-VL 1.5</option>
+            <option value="glm">GLM-OCR 0.9B</option>
+            <option value="qwen">Qwen3-VL 2B</option>
+          </select></label>
+        <label class="field">Page folder<select id="send-folder"></select></label>
+        <label class="field">Select pages<input type="text" id="send-range" placeholder="e.g. 1-15, 20"></label>
+        <button class="plain" id="send-apply">Select these</button>
+        <button class="plain" id="send-all">All</button>
+        <button class="plain" id="send-none">None</button>
+      </div>
+      <p class="muted">Click a page to select or unselect it. Its text shows below. Orange outline = OCR warning on that page.</p>
+      <div class="chips" id="send-chips"></div>
+      <p id="send-summary" style="margin-top:12px"></p>
+      <pre class="text" id="send-preview" style="max-height:320px"><span class="muted">Click a page to preview it.</span></pre>
+      <label class="consent">
+        <input type="checkbox" id="send-consent">
+        <span>I allow sending the selected pages (private deed text) to OpenAI with model <b id="send-model"></b>.
+          This uses the API key in .env and may cost money.</span>
+      </label>
+      <button class="primary" id="send-start" disabled>Send to OpenAI</button>
+    </div>
+  </section>
+
+  <!-- 3. Results -->
+  <section id="tab-results" hidden>
+    <div class="card">
+      <div class="row">
+        <label class="field">Result to show (newest first)<select id="result-run" style="min-width:340px"></select></label>
+        <button class="plain" id="result-refresh">Refresh</button>
+      </div>
+    </div>
+    <div id="result-view"></div>
+  </section>
+</main>
+
+<div id="jobbar">
+  <div class="top" id="job-top">
+    <span id="job-state" class="badge info">idle</span>
+    <span id="job-label" class="muted">No run started from this page.</span>
+    <span style="flex:1"></span>
+    <button id="job-stop" hidden>Stop run</button>
+    <span class="muted">log ▾</span>
+  </div>
+  <pre id="job-log"></pre>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const state = { info:null, pages:{}, selected:new Set(), lastJob:"idle" };
+const WARN = /\[UNRELIABLE OCR|\[No text recognized\]|\[SECOND READING/i;  // SECOND READING: GLM folders made before 2026-12-27
+const needsCheck = p => Boolean(p.note) || WARN.test(p.text);
+
+/* Remember what was chosen, so a browser refresh opens the same view. */
+const SAVE_KEY = "deed-viewer";
+const saved = (() => { try { return JSON.parse(localStorage.getItem(SAVE_KEY)) || {}; } catch { return {}; } })();
+function remember(patch) {
+  Object.assign(saved, patch);
+  try { localStorage.setItem(SAVE_KEY, JSON.stringify(saved)); } catch { /* private mode: just don't remember */ }
+}
+const FIELDS = ["ocr-engine", "ocr-pdf", "ocr-pages", "ocr-dpi", "browse-engine", "browse-folder",
+                "send-engine", "send-folder", "send-range", "result-run"];
+function choose(select, value) {  // pick a saved option only if it still exists
+  if (value != null && [...select.options].some(o => o.value === String(value))) { select.value = String(value); return true; }
+  return false;
+}
+
+/* Build DOM safely: text always goes through textContent. */
+function el(tag, attrs = {}, ...kids) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v; else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined)
+    node.append(kid instanceof Node ? kid : String(kid));
+  return node;
+}
+async function api(path, body) {
+  const res = await fetch(path, body ? { method:"POST", headers:{ "Content-Type":"application/json" }, body:JSON.stringify(body) } : {});
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || res.statusText));
+  return data;
+}
+function fill(select, items, keep) {
+  const old = keep ? select.value : null;
+  select.replaceChildren(...items.map(([value, text]) => el("option", { value }, text)));
+  if (old && items.some(([v]) => String(v) === old)) select.value = old;
+}
+
+/* ---------- tabs ---------- */
+function openTab(tab) {
+  const btn = document.querySelector(`nav button[data-tab="${tab}"]`) || document.querySelector("nav button");
+  document.querySelectorAll("nav button").forEach(b => b.classList.toggle("active", b === btn));
+  for (const t of ["ocr", "send", "results"]) $("tab-" + t).hidden = t !== btn.dataset.tab;
+  remember({ tab: btn.dataset.tab });
+  history.replaceState(null, "", "#" + btn.dataset.tab);
+  if (btn.dataset.tab === "results") return loadRuns();
+}
+document.querySelectorAll("nav button").forEach(btn => btn.onclick = () => openTab(btn.dataset.tab));
+
+/* ---------- info and folders ---------- */
+async function loadInfo() {
+  state.info = await api("/api/info");
+  fill($("ocr-pdf"), state.info.pdfs.map(p => [p, p]), true);
+  fill($("ocr-dpi"), state.info.dpis.map(d => [d, d + " dpi"]), true);
+  if (!$("ocr-dpi").dataset.set) {
+    choose($("ocr-pdf"), saved["ocr-pdf"]);
+    if (!choose($("ocr-dpi"), saved["ocr-dpi"])) $("ocr-dpi").value = 240;
+    $("ocr-dpi").dataset.set = 1;
+  }
+  $("send-model").textContent = state.info.model;
+  await Promise.all(["browse", "send"].map(prefix => fillFolders(prefix)));
+}
+function fillFolders(prefix) {
+  const folders = state.info.ocr[$(prefix + "-engine").value] || [];
+  const select = $(prefix + "-folder");
+  const before = select.value;
+  fill(select, folders.map(f => [f.name, `${f.name} (${f.pages} pages)`]), true);
+  if (!state.pages[prefix]) choose(select, saved[prefix + "-folder"]);  // first load: the saved folder
+  if (!folders.length) select.replaceChildren(el("option", { value:"" }, "no OCR pages yet"));
+  remember({ [prefix + "-folder"]: select.value });
+  if (select.value !== before || !state.pages[prefix]) return loadFolder(prefix);
+}
+async function loadFolder(prefix) {
+  const engine = $(prefix + "-engine").value, folder = $(prefix + "-folder").value;
+  const key = engine + "/" + folder;
+  state.pages[prefix] = folder ? await api(`/api/pages/${engine}/${encodeURIComponent(folder)}`) : [];
+  if (prefix === "browse") {
+    const page = saved.browseKey === key ? saved.browsePage : undefined;
+    return drawBrowse(state.pages.browse.some(p => p.page === page) ? page : undefined);
+  }
+  const all = state.pages.send.map(p => p.page);
+  // Same folder as before the refresh: keep the ticked pages; a new folder starts with all pages.
+  state.selected = new Set(saved.sendKey === key && Array.isArray(saved.sendSelected)
+    ? saved.sendSelected.filter(n => all.includes(n)) : all);
+  drawSend();
+}
+
+/* ---------- 1. OCR ---------- */
+function showPdf(open) {
+  const name = $("ocr-pdf").value;
+  $("pdf-box").hidden = !open || !name;
+  $("pdf-toggle").textContent = $("pdf-box").hidden ? "View PDF" : "Hide PDF";
+  if (!$("pdf-box").hidden) $("pdf-frame").src = "/api/pdf/" + encodeURIComponent(name);
+}
+$("pdf-toggle").onclick = () => { showPdf($("pdf-box").hidden); remember({ pdfOpen: !$("pdf-box").hidden }); };
+$("ocr-pdf").onchange = () => { if (!$("pdf-box").hidden) showPdf(true); };
+$("ocr-file").onchange = async () => {
+  const file = $("ocr-file").files[0];
+  if (!file) return;
+  const msg = $("ocr-upload-msg");
+  msg.textContent = `Uploading ${file.name} …`;
+  try {
+    const res = await fetch("/api/upload?name=" + encodeURIComponent(file.name), { method:"POST", body:file });
+    const data = await res.json();
+    if (res.status === 404) throw new Error("the viewer is running old code. Stop it (Ctrl+C) and start python web_app.py again.");
+    if (!res.ok) throw new Error(data.detail || res.statusText);
+    await loadInfo();
+    $("ocr-pdf").value = data.name;
+    showPdf(true);
+    msg.textContent = `✓ Uploaded as ${data.name} (${(data.size / 1048576).toFixed(1)} MB). Choose the OCR model and click Start OCR.`;
+  } catch (e) { msg.textContent = "Upload failed: " + e.message; }
+  $("ocr-file").value = "";
+};
+$("ocr-start").onclick = async () => {
+  try {
+    await api("/api/ocr", { engine:$("ocr-engine").value, pdf:$("ocr-pdf").value,
+                            pages:$("ocr-pages").value, dpi:Number($("ocr-dpi").value) });
+    openLog(); pollJob();
+  } catch (e) { alert(e.message); }
+};
+$("browse-engine").onchange = () => fillFolders("browse");
+$("browse-folder").onchange = () => loadFolder("browse");
+function drawBrowse(active) {
+  const pages = state.pages.browse || [];
+  const list = $("browse-list");
+  list.replaceChildren(...pages.map(p => el("button", { class: p.page === active ? "active" : "", onclick: () => drawBrowse(p.page) },
+    el("span", {}, "Page " + p.page),
+    needsCheck(p) ? el("span", { class:"badge warn" }, "check") : el("span", { class:"muted" }, p.text.length))));
+  const page = pages.find(p => p.page === active);
+  remember({ browseKey: $("browse-engine").value + "/" + $("browse-folder").value, browsePage: page ? page.page : null });
+  if (page) list.querySelector(".active")?.scrollIntoView({ block:"nearest" });
+  $("browse-text").replaceChildren(
+    ...(page?.note ? [el("div", { class:"page-note" }, "⚠ Check with the scan (this note is not part of the page text): " + page.note)] : []),
+    page ? page.text : (pages.length ? "Choose a page on the left." : "No pages in this folder."));
+  const folder = (state.info.ocr[$("browse-engine").value] || []).find(f => f.name === $("browse-folder").value);
+  $("browse-scan").replaceChildren(
+    !page ? el("span", { class:"muted" }, "The scanned page shows here.")
+    : folder?.pdf ? el("img", { alt:`Page ${page.page} of ${folder.pdf}`, src:`/api/pdf/${encodeURIComponent(folder.pdf)}/page/${page.page}` })
+    : el("span", { class:"muted" }, "The PDF for this folder is not in input/, so the scan cannot be shown."));
+}
+
+/* ---------- 2. Send to OpenAI ---------- */
+$("send-engine").onchange = () => fillFolders("send");
+$("send-folder").onchange = () => loadFolder("send");
+$("send-all").onclick = () => { state.selected = new Set((state.pages.send || []).map(p => p.page)); drawSend(); };
+$("send-none").onclick = () => { state.selected.clear(); drawSend(); };
+$("send-apply").onclick = () => {
+  const wanted = new Set();
+  for (const part of $("send-range").value.split(",")) {
+    const m = part.trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+    if (!m) continue;
+    for (let n = +m[1]; n <= +(m[2] || m[1]); n++) wanted.add(n);
+  }
+  state.selected = new Set((state.pages.send || []).map(p => p.page).filter(n => wanted.has(n)));
+  drawSend();
+};
+$("send-consent").onchange = drawSend;
+function drawSend() {
+  const pages = state.pages.send || [];
+  $("send-chips").replaceChildren(...pages.map(p => el("span", {
+    class: "chip" + (state.selected.has(p.page) ? " on" : "") + (needsCheck(p) ? " warn" : ""),
+    onclick: () => { state.selected.has(p.page) ? state.selected.delete(p.page) : state.selected.add(p.page);
+                     $("send-preview").textContent = `Page ${p.page}\n\n${p.text}`; drawSend(); } }, p.page)));
+  const chosen = pages.filter(p => state.selected.has(p.page));
+  remember({ sendKey: $("send-engine").value + "/" + $("send-folder").value, sendSelected: [...state.selected] });
+  const chars = chosen.reduce((sum, p) => sum + p.text.length, 0);
+  $("send-summary").textContent = chosen.length
+    ? `${chosen.length} of ${pages.length} pages selected · ${chars.toLocaleString()} characters · ${Math.ceil(chosen.length / (state.info.batch || 20))} OpenAI requests (${state.info.batch || 20} pages each)`
+    : "No pages selected.";
+  $("send-start").disabled = !chosen.length || !$("send-consent").checked;
+}
+$("send-start").onclick = async () => {
+  try {
+    await api("/api/openai", { engine:$("send-engine").value, folder:$("send-folder").value,
+                               pages:[...state.selected], allow_upload:$("send-consent").checked });
+    $("send-consent").checked = false; drawSend(); openLog(); pollJob();
+  } catch (e) { alert(e.message); }
+};
+
+/* ---------- 3. Results ---------- */
+$("result-refresh").onclick = () => loadRuns();
+$("result-run").onchange = () => loadResult();
+async function loadRuns(pickNewest) {
+  const runs = await api("/api/results");
+  const before = $("result-run").value;
+  fill($("result-run"), runs.map(r => [r.name, `${r.name} — ${r.model || "?"} — ${r.deeds ?? "?"} deeds`]), !pickNewest);
+  if (!before && !pickNewest) choose($("result-run"), saved["result-run"]);  // first load: the saved run
+  if (!runs.length) { $("result-view").replaceChildren(el("div", { class:"card muted" }, "No OpenAI results yet.")); return; }
+  if (pickNewest || $("result-run").value !== before || !$("result-view").childElementCount) return loadResult();
+}
+const money = key => /price|amount/.test(key);
+function show(value, key = "") {
+  if (value === null || value === undefined || value === "" || (Array.isArray(value) && !value.length))
+    return el("span", { class:"empty" }, "—");
+  if (Array.isArray(value)) return el("span", {}, value.map(v => el("span", { class:"item" }, show(v, key))));
+  if (typeof value === "object") {
+    if ("name" in value) return el("span", {}, value.name, value.represented_by ? el("span", { class:"muted" }, " — through " + value.represented_by) : null);
+    if ("value" in value && "page" in value) return el("span", {}, String(value.value), value.page == null ? "" : el("span", { class:"muted" }, ` (page ${value.page})`));
+    return el("span", {}, Object.entries(value).filter(([, v]) => v !== null && v !== "")
+      .map(([k, v]) => el("span", { class:"item" }, el("span", { class:"muted" }, k.replaceAll("_", " ") + ": "), show(v, k))));
+  }
+  if (typeof value === "number" && money(key)) return "₹ " + value.toLocaleString("en-IN");
+  return String(value);
+}
+function table(obj) {
+  return el("table", {}, Object.entries(obj).map(([k, v]) => el("tr", {}, el("th", {}, k.replaceAll("_", " ")), el("td", {}, show(v, k)))));
+}
+async function loadResult() {
+  const name = $("result-run").value;
+  if (!name) return;
+  const { final, conflicts } = await api("/api/results/" + encodeURIComponent(name));
+  state.result = { final, conflicts, deeds: Object.keys(final).filter(k => k.startsWith("NEW SALE DEED")) };
+  remember({ "result-run": name });
+  const index = saved.resultRun === name ? saved.resultDeed : 0;  // same run as before: same deed
+  drawResult(Number.isInteger(index) && index < state.result.deeds.length ? index : 0);
+}
+
+/* Plain words for the screen. */
+const niceDate = d => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d || "");
+  return m ? new Date(+m[1], m[2] - 1, +m[3]).toLocaleDateString("en-IN", { day:"numeric", month:"short", year:"numeric" }) : d; };
+const rupees = n => typeof n === "number" ? "₹ " + n.toLocaleString("en-IN") : null;
+const people = list => (list || []).map(p => typeof p === "string" ? p : p.name + (p.represented_by ? ` (through ${p.represented_by})` : ""));
+function area(f) {
+  const parts = [f.bigha != null && `${f.bigha} Bigha`, f.biswa != null && `${f.biswa} Biswa`].filter(Boolean);
+  return parts.join(" ") || null;
+}
+function rate(r) { return r && r.amount != null ? `${rupees(r.amount)} per ${r.unit || "unit"}` : null; }
+function thingsToCheck(d, found) {
+  const items = (d.doubts || []).map(text => text);
+  for (const c of found) {
+    const values = (c.values || []).map(v => typeof v === "object" ? (v.page == null ? String(v.value) : `${v.value} (page ${v.page})`) : v).join(", ");
+    const item = c.item.replaceAll("_", " ");
+    items.push(`${item[0].toUpperCase() + item.slice(1)}: the pages show ${values}` + (c.used_value ? `; used ${c.used_value}` : "") + `. ${c.reason || ""}`);
+  }
+  return items;
+}
+
+function fact(label, value, big) {
+  const empty = value === null || value === undefined || value === "" || (Array.isArray(value) && !value.length);
+  return el("div", { class: "fact" + (big ? " big" : "") }, el("div", { class:"fact-label" }, label),
+    el("div", { class:"fact-value" }, empty ? el("span", { class:"empty" }, "Not found")
+      : Array.isArray(value) ? value.map(v => el("div", {}, v)) : value));
+}
+function group(title, ...facts) { return el("div", { class:"group" }, el("h3", {}, title), el("div", { class:"facts" }, facts)); }
+
+function drawResult(index) {
+  const { final, conflicts, deeds } = state.result;
+  const found = deed => conflicts?.deeds?.[deed]?.conflicts || [];
+  const tiles = el("div", { class:"tiles" }, deeds.map((deed, i) => {
+    const d = final[deed], checks = thingsToCheck(d, found(deed)).length;
+    return el("button", { class: "tile" + (i === index ? " active" : ""), onclick: () => drawResult(i) },
+      el("div", { class:"tile-title" }, `Sale Deed ${i + 1}`),
+      el("div", { class:"tile-sub" }, `Pages ${d.pages.start}–${d.pages.end}`),
+      el("div", { class:"tile-money" }, rupees(d.fields?.selling_price) || "—"),
+      el("div", { class: checks ? "tile-check warn" : "tile-check ok" }, checks ? `⚠ ${checks} to check` : "✓ nothing to check"));
+  }));
+
+  remember({ resultRun: $("result-run").value, resultDeed: index });
+  const deed = deeds[index], d = final[deed], f = d.fields || {}, c = d.checklist || {};
+  const checks = thingsToCheck(d, found(deed));
+  const detail = el("div", { class:"card deed" },
+    el("div", { class:"deed-head" },
+      el("h2", {}, `Sale Deed ${index + 1}`),
+      el("span", { class:"muted" }, `Pages ${d.pages.start} to ${d.pages.end} · ${d.pages.count} pages`)),
+    el("div", { class:"parties" },
+      fact("Seller", people(f.seller_name), true),
+      el("div", { class:"arrow" }, "→"),
+      fact("Buyer", people(f.buyer_name), true)),
+    group("Sale",
+      fact("Date of sale", niceDate(f.sale_deed_date)),
+      fact("Selling price", rupees(f.selling_price)),
+      fact("Consideration amount", rupees(f.consideration_amount)),
+      fact("Registration number", c.registration_numbers),
+      fact("Stamp certificate", c.stamp_certificate_numbers)),
+    group("Land",
+      fact("Village", f.village),
+      fact("Khasra number", f.khasra_number),
+      fact("Land area", area(f)),
+      fact("Land use", f.intended_land_use),
+      fact("Property address", f.property_address)),
+    group("Government value",
+      fact("Circle rate", rate(f.circle_rate_per_area)),
+      fact("Circle rate value", rupees(f.circle_rate_amount))),
+    group("Buyer",
+      fact("Buyer address", f.buyer_address)),
+    checks.length
+      ? el("div", { class:"check-box" }, el("h3", {}, `Please check (${checks.length})`), el("ul", { class:"list" }, checks.map(x => el("li", {}, x))))
+      : el("div", { class:"ok-box" }, "✓ Nothing to check for this deed."),
+    el("details", { class:"tech" }, el("summary", {}, "Technical details"),
+      el("p", {}, el("b", {}, "Why this is a new deed: "), d.why_new_deed || "—"),
+      d.signals?.length ? el("div", { class:"chips" }, d.signals.map(x => el("span", { class:"chip" }, x))) : null,
+      table(c),
+      el("pre", { class:"text", style:"margin-top:10px" }, JSON.stringify(d, null, 2))));
+
+  const summary = el("p", { class:"summary" },
+    `This file (${final.source}, ${final.total_pages} pages) contains `, el("b", {}, `${deeds.length} sale deeds`),
+    `. Click a deed to see its details.`, el("span", { class:"muted" }, `  Read by ${final.model}.`));
+  $("result-view").replaceChildren(summary, tiles, detail);
+}
+
+/* ---------- background run bar ---------- */
+function openLog() { $("jobbar").classList.add("open"); }
+$("job-top").onclick = e => { if (e.target.id !== "job-stop") $("jobbar").classList.toggle("open"); };
+$("job-stop").onclick = async () => { if (confirm("Stop the running job?")) { await api("/api/job/stop", {}); pollJob(); } };
+async function pollJob() {
+  const job = await api("/api/job");
+  const colours = { idle:"info", running:"warn", done:"ok", failed:"bad" };
+  $("job-state").className = "badge " + colours[job.state];
+  $("job-state").textContent = job.state;
+  $("job-label").textContent = job.label ? `${job.label} · ${job.seconds}s` : "No run started from this page.";
+  $("job-stop").hidden = job.state !== "running";
+  const log = $("job-log"), atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
+  log.textContent = job.log || "";
+  if (atEnd) log.scrollTop = log.scrollHeight;
+  if (state.lastJob === "running" && job.state !== "running") {  // a run just ended: show its new files
+    await loadInfo();
+    if (job.label.startsWith("OpenAI") && job.state === "done") {
+      document.querySelector('nav button[data-tab="results"]').click(); loadRuns(true);
+    }
+  }
+  state.lastJob = job.state;
+  if (job.state === "running") setTimeout(pollJob, 2000);
+}
+
+/* Start: restore the saved choices, then open the tab from the address (#results) or the last one. */
+async function init() {
+  for (const id of FIELDS) {
+    const node = $(id);
+    if (node.tagName === "SELECT") choose(node, saved[id]); else if (saved[id] != null) node.value = saved[id];
+    node.addEventListener(node.tagName === "SELECT" ? "change" : "input", () => remember({ [id]: node.value }));
+  }
+  try {
+    await loadInfo();
+    if (saved.pdfOpen) showPdf(true);
+    await openTab(location.hash.slice(1) || saved.tab || "ocr");
+  } catch (e) { alert("Could not load: " + e.message); }
+}
+init();
+pollJob();
+</script>
+</body>
+</html>

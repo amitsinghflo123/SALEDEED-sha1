@@ -3,3 +3,7 @@ Pillow>=9.1
 openai>=2.54,<3
 pydantic>=2.8,<3
 python-dotenv>=1,<2
+langsmith>=0.18,<1
+fastapi>=0.168,<1
+uvicorn>=0.58,<1
+psycopg[binary]>=3.2,<4

@@ -1,50 +1,47 @@
-"""Build and present the OpenAI-only final output.
-Final JSON generation """
+"""Compute page ranges and write final_output.json, conflicts.json and a console summary."""
 from .pages import save
-from .validation import check_fields, verify_identifiers
+from .validation import conflict_report, validate_deeds
 
 
-def write_report(folder, source_name, model, pages, ranges, unassigned, results):
-    identifiers = verify_identifiers(results, ranges, pages)
-
-    final = dict(source=source_name, model=model, total_pages=len(pages), total_deeds=len(ranges))
-    for i, (nums, result, idents) in enumerate(zip(ranges, results, identifiers), 1):
-        text = "\n".join(pages[n] for n in nums)
-        verified = {kind: [x["value"] for x in idents if x["verified"] and x["kind"] == kind]
-                    for kind in ("stamp_certificate", "registration")}
-        problems = [f"{x['kind']} {x['value']}: {x['problem']}" for x in idents if not x["verified"]]
-        problems += [f"no verified {kind} number" for kind, values in verified.items() if not values]
-        unchecked = check_fields(result["fields"], text)
-        problems += [f"{key} not found in this deed's pages" for key in unchecked]
-        weak = [n for n in nums if "[unreliable ocr" in pages[n].lower()
-                or "[no text recognized]" in pages[n].lower()]
-        problems += [f"unreliable OCR on page {n}" for n in weak]
-        final[f"NEW DEED {i}"] = dict(
-            pages=dict(start=nums[0], end=nums[-1], count=len(nums)),
-            stamp_certificate=verified["stamp_certificate"],
-            registration_number=verified["registration"],
-            fields=result["fields"],
-            review=problems,
-            model_doubts=result["doubts"],
-            requires_review=bool(problems or result["doubts"]))
-    final["unassigned_pages"] = unassigned
-    final["requires_review"] = bool(unassigned or not ranges or any(
-        final[f"NEW DEED {i}"]["requires_review"] for i in range(1, len(ranges) + 1)))
+def write_report(folder, source_name, model, total_pages, last, last_page=None, pages=None):
+    """last_page: the highest page number sent; differs from total_pages when
+    only some pages (e.g. 30-44) were chosen. pages: {number: OCR text}, used
+    to check that each conflict value is printed on the page it names."""
+    deeds = sorted(last.get("deeds", []), key=lambda d: d["start_page"])
+    checked, amount_conflicts = validate_deeds(deeds, last_page or total_pages, pages)
+    final = dict(source=source_name, model=model, total_pages=total_pages, total_deeds=len(deeds))
+    for i, deed in enumerate(deeds, 1):
+        # The model reliably finds starts but often stops end_page early. A deed
+        # always runs to the page before the next deed (or the last page).
+        end = deeds[i]["start_page"] - 1 if i < len(deeds) else (last_page or total_pages)
+        final[f"NEW SALE DEED {i}"] = dict(
+            pages=dict(start=deed["start_page"], end=end, count=end - deed["start_page"] + 1),
+            why_new_deed=deed["why_new_deed"],
+            signals=deed["signals"],
+            checklist=deed["checklist"],
+            fields=deed["fields"],
+            conflicts=len(checked[i - 1][0]),
+            doubts=deed["doubts"])
+    conflicts = conflict_report(source_name, final, deeds, checked, pages, amount_conflicts)
+    for name, entry in conflicts["deeds"].items():  # model and Python conflicts together
+        final[name]["conflicts"] = len(entry["conflicts"])
     save(folder/"final_output.json", final)
-
-    print_summary(folder, final)
+    save(folder/"conflicts.json", conflicts)
+    print_summary(folder, final, conflicts)
     return final
 
 
-def print_summary(folder, final):
-    unassigned = final["unassigned_pages"]
+def print_summary(folder, final, conflicts):
     print("\nFINAL OUTPUT", flush=True)
     for i in range(1, final["total_deeds"] + 1):
-        deed = final[f"NEW DEED {i}"]
-        print(f"NEW DEED {i}: pages {deed['pages']['start']}-{deed['pages']['end']} | "
-              f"certificate {', '.join(deed['stamp_certificate']) or '-'} | "
-              f"registration {', '.join(deed['registration_number']) or '-'} | "
-              f"{'REVIEW' if deed['requires_review'] else 'OK'}", flush=True)
-    if unassigned:
-        print(f"Unassigned pages: {unassigned}", flush=True)
+        name = f"NEW SALE DEED {i}"
+        deed = final[name]
+        check = deed["checklist"]
+        found = len(conflicts["deeds"].get(name, {}).get("conflicts", []))
+        print(f"{name}: pages {deed['pages']['start']}-{deed['pages']['end']} | "
+              f"certificate {', '.join(check['stamp_certificate_numbers']) or '-'} | "
+              f"registration {', '.join(check['registration_numbers']) or '-'} | "
+              f"conflicts {found}", flush=True)
+        print(f"    why: {deed['why_new_deed']}", flush=True)
     print(f"Saved {folder/'final_output.json'}", flush=True)
+    print(f"Saved {folder/'conflicts.json'} ({conflicts['total_conflicts']} conflicts)", flush=True)

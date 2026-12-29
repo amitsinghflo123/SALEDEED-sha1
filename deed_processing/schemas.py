@@ -1,4 +1,4 @@
-"""Internal evidence records and the separate, strict public deed contract."""
+"""Strict response schemas for the OpenAI-only rolling batches."""
 from datetime import date
 from typing import Literal
 
@@ -42,8 +42,6 @@ class Deed(Strict):
 
 
 ARRAYS = {"seller_name", "buyer_name", "khasra_number"}
-NUMBERS = {"bigha", "biswa", "selling_price", "circle_rate_per_area.amount",
-           "circle_rate_amount", "consideration_amount"}
 
 
 def empty_deed():
@@ -52,53 +50,79 @@ def empty_deed():
     return Deed.model_validate(data).model_dump()
 
 
-class Claim(Strict):
-    field: Literal["seller_name", "buyer_name", "khasra_number", "bigha", "biswa",
-                   "selling_price", "sale_deed_date", "circle_rate_per_area.amount",
-                   "circle_rate_per_area.unit", "circle_rate_amount", "consideration_amount",
-                   "buyer_address", "village", "property_address", "intended_land_use"]
-    value: str | Number
-    quote: str
+# ---- OpenAI-only rolling batches (pipeline.py) ----
+
+Signal = Literal["STAMP_FRONT", "DEED_TITLE", "EXECUTION_CLAUSE", "NEW_IDENTIFIER",
+                 "NEW_PARTIES", "COVER_SHEET", "SHARED_PAGE"]
 
 
-class Decision(Strict):
+class Party(Strict):
+    name: str
+    represented_by: str | None
+
+
+class SaleFields(Deed):
+    """The 15 fields, with each seller and buyer listed once with its representative."""
+    seller_name: list[Party]
+    buyer_name: list[Party]
+
+
+class Checklist(Strict):
+    """Evidence the model used to recognise this deed as a separate sale."""
+    stamp_certificate_numbers: list[str]
+    stamp_front_pages: list[int]
+    registration_numbers: list[str]
+    deed_title: str | None
+    execution_clause: str | None
+    execution_page: int | None
+    execution_date: str | None
+
+
+PageType = Literal["STAMP_FRONT", "COVER_SHEET", "STAMP_BACK", "DEED_TITLE_OR_EXECUTION", "DEED_BODY",
+                   "SCHEDULE_OR_MAP", "DECLARATION_OR_AFFIDAVIT", "REGISTRATION", "PHOTO_OR_ID",
+                   "BLANK_OR_UNREADABLE", "OTHER"]
+
+
+class PageCall(Strict):
+    """Evidence comes first so the decision is made from it, not from habit."""
     page: int
-    relationship: Literal["NEW_DEED", "SAME_DEED", "UNCERTAIN", "UNASSIGNED"]
-    reason: str
-    quote: str
-    claims: list[Claim]
-    review: list[str]
+    page_type: PageType
+    certificate_numbers_on_page: list[str]
+    registration_numbers_on_page: list[str]
+    execution_clause_on_page: bool
+    identity_test: str
+    relationship: Literal["NEW_DEED", "SAME_DEED", "UNCERTAIN"]
+    deed_number: int | None
 
 
-class Batch(Strict):
-    decisions: list[Decision]
-
-
-class Finding(Strict):
-    start_page: int
-    end_page: int
-    opening_page: int | None
-    identifiers: list[str]
-    evidence_pages: list[int]
-    reason: str
-    fields: Deed
-    doubts: list[str]
-
-
-class Review(Strict):
-    deeds: list[Finding]
-    unresolved_pages: list[int]
-    limitations: list[str]
-
-
-class Identifier(Strict):
-    kind: Literal["stamp_certificate", "registration"]
+class FoundValue(Strict):
     value: str
     page: int
-    quote: str
 
 
-class DeedResult(Strict):
-    identifiers: list[Identifier]
-    fields: Deed
+class Conflict(Strict):
+    """One item for which a deed's own pages print more than one value."""
+    item: str
+    values: list[FoundValue]
+    used_value: str | None
+    reason: str
+
+
+class SaleDeed(Strict):
+    deed_number: int
+    start_page: int
+    end_page: int
+    why_new_deed: str
+    signals: list[Signal]
+    checklist: Checklist
+    fields: SaleFields
+    conflicts: list[Conflict]
     doubts: list[str]
+
+
+class Rolling(Strict):
+    """One batch answer: a decision per target page and the deeds that have a
+    page in this batch (the open deed and new deeds). merger.merge_deeds
+    keeps the earlier deeds."""
+    page_decisions: list[PageCall]
+    deeds: list[SaleDeed]
