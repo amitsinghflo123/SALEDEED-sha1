@@ -1,225 +1,405 @@
-# Sale deed OCR | Project handoff
+# Sale Deed Extraction: scanned PDF → structured JSON → PostgreSQL / GIS
 
-Last updated 2026-12-28
+Turns scanned Indian sale deed PDFs into one structured record per deed:
+seller, buyer, land area, khasra numbers, price, date, circle rate and more.
+A single PDF can contain several deeds; the pipeline finds where each one
+starts and ends.
 
-## Start here
+- **OCR runs locally** on your own GPU (Ollama). Scans never leave the computer at this step.
+- **OpenAI** reads the OCR text, splits it into deeds and fills the fields.
+- **Python checks** every value against the OCR text of the deed's own pages
+  and lists anything suspicious in a "please check" report.
+- **PostgreSQL + PostGIS** stores the results, ready to join to a khasra map.
+- **A local web viewer** lets you upload a PDF, run every step and read the results.
 
-See [Architecture walkthrough](ARCHITECTURE.md) for the two stages, file
-map, prompt rules, example requests and how a page reaches the JSON report.
+For how the code works inside, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
-This Windows project turns scanned sale deed PDFs into page-numbered text for
-human review. Run `main.py` from the project root. The owner prefers one command
-and a small set of modules so prompts, rendering and OCR can change independently.
-Keep this README current when making changes. See [AGENTS.md](AGENTS.md).
+---
 
-**Current scope.** Local OCR produces page files. The only LLM stage is
-`--stage openai-only`: rolling OpenAI batches (20 pages + 3 overlap by default) find each sale deed and
-fill its fields. The joint mode and the offline splitter were removed.
+## Contents
 
-**Main challenge.** The model sometimes repeats or invents text on difficult
-scans. In the second saved full run, pages 6, 18 and 20 remained incomplete
-after retries. Review them against the PDF before using those readings.
+1. [How it works](#how-it-works)
+2. [What it extracts](#what-it-extracts)
+3. [Requirements](#requirements)
+4. [Setup](#setup)
+5. [How to run](#how-to-run)
+6. [Output files](#output-files)
+7. [Project layout](#project-layout)
+8. [Configuration (.env)](#configuration-env)
+9. [Accuracy, cost and limits](#accuracy-cost-and-limits)
+10. [Privacy](#privacy)
+11. [Maintainer notes and change history](#maintainer-notes)
 
-## Working constraints
+---
 
-- Keep scans and results local by default. Never include deed contents or
-  secrets in project documentation. Avoid unnecessary model downloads.
-- Ask and wait for explicit permission before uploading files or consuming
-  cloud GPU resources, including notebook pushes, reruns and retries. Identify
-  files, destination, hardware and runtime limit. Cover both actions explicitly
-  if requesting upload and execution together.
-- Never use paid resources. Check free quota first and stop if cost or free
-  availability is unclear. For approved cloud GPU experiments prefer private
-  Kaggle T4 x 2 notebooks, internet off by default, bounded runtime and verified
-  shutdown. Prefer remote inputs and retrieve only small required outputs.
-  For Kaggle CLI work use the kaggle-cli skill and `~/.codex/KAGGLE-GPU.md`.
+## How it works
 
-Run commands from the project folder. The default input is `input/SALE DEED.pdf`.
-Results go to `output/`. Keep scans and transcripts private.
+```text
+ PDF in input/
+    │
+    ▼
+ STAGE 1 · OCR  (local GPU via Ollama, free)        python main.py [--engine glm]
+    PDF page → image (240 DPI) → OCR model → loop/cut-off check → retry
+    (higher contrast, then page split in two) → page_001.txt, page_002.txt …
+    Models: PaddleOCR-VL 1.5 (default) · GLM-OCR 0.9B (--engine glm) · Qwen3-VL 2B (qwen_ocr.py)
+    │
+    ▼
+ STAGE 2 · OPENAI  (cloud, paid, needs explicit flags)   python main.py --stage openai-only
+    Rolling batches: 20 new pages + 3 overlap pages + a short summary of the
+    previous answer → one request → for every page SAME_DEED / NEW_DEED /
+    UNCERTAIN, and for each open or new deed its checklist and fields.
+    Python merges the batches, then validates each deed on its own pages only:
+    amounts (digits and words, 10×/100× slips), khasra, certificate variants,
+    registration numbers.
+    → final_output.json   (NEW SALE DEED 1, 2, …)
+    → conflicts.json      (values to check, with page numbers)
+    │
+    ▼
+ STAGE 3 · GIS  (local, free)                       python main.py --stage gis [--load-db]
+    Normalises the fields (khasra split, area in sq m, village key)
+    → gis_output.json, gis_output.geojson
+    → PostgreSQL tables: sale_deeds (one row per deed), conflicts (one row per value)
+
+ WEB VIEWER  python web_app.py → http://127.0.0.1:8000  (runs stages 1 and 2 from the browser)
+```
+
+Each stage reads the files of the previous one, so you can rerun any stage
+without repeating the others.
+
+---
+
+## What it extracts
+
+One record per sale deed:
+
+| Field | Meaning |
+|---|---|
+| `seller_name`, `buyer_name` | Each party once, with its signing representative (`{"name", "represented_by"}`) |
+| `bigha`, `biswa` | Area sold, in traditional units |
+| `khasra_number` | Survey numbers as printed, e.g. `26//7/1 min (2-08)` |
+| `selling_price`, `consideration_amount` | Amounts in rupees |
+| `sale_deed_date` | Execution date (YYYY-MM-DD) |
+| `circle_rate_per_area` | Government rate: `amount` and `unit` |
+| `circle_rate_amount` | Total government (minimum) value |
+| `buyer_address`, `village`, `property_address`, `intended_land_use` | Location and use |
+
+Plus, per deed: page range, stamp certificate numbers, registration numbers,
+why the model thinks a new deed starts, conflicts and doubts.
+
+**Supported deed types.** Built and tested for **agricultural land**
+(bigha/biswa/khasra). Residential deeds (flats, houses) work, but the
+area in sq m is not captured yet. Industrial deeds have not been tested.
+Agreements to Sell, GPAs and leases are not recognised as separate documents
+yet and can be attached to the preceding deed.
+
+---
+
+## Requirements
+
+| Need | For | Notes |
+|---|---|---|
+| Windows 10/11 | everything | Commands below are PowerShell. Other systems work with path changes |
+| Python 3.12 | everything | |
+| [Ollama](https://ollama.com/download) + NVIDIA GPU | Stage 1 (OCR) | Tested on a 4 GB RTX 3050. Runs on CPU too, but very slowly |
+| OpenAI API key | Stage 2 | A model with Structured Outputs (Responses API) |
+| PostgreSQL + PostGIS | Stage 3 `--load-db` only | Tested with PostgreSQL 18 and PostGIS 3.6 |
+| LangSmith key | optional | Request tracing (time, tokens, cost) |
+
+---
 
 ## Setup
 
-Use Python 3.12. If the virtual environment is missing, create it with
-`python -m venv .venv`. Install the dependencies with
-`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`.
-
-Start Ollama locally on port 11434. The configured model is
-`hf.co/PaddlePaddle/PaddleOCR-VL-1.5-GGUF`. Check availability with
-`ollama list`. A missing model requires a separate download.
-
-## Run
-
 ```powershell
+# 1. Get the code
+git clone https://github.com/amitsinghflo123/SALEDEED-sha1.git
+cd SALEDEED-sha1
+
+# 2. Python environment
+python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python main.py
+pip install -r requirements.txt
+
+# 3. OCR models (download only the ones you will use)
+ollama pull hf.co/PaddlePaddle/PaddleOCR-VL-1.5-GGUF   # default engine
+ollama pull glm-ocr:q8_0                               # --engine glm (recommended)
+ollama pull qwen3-vl:2b-instruct                       # qwen_ocr.py
+ollama list
+
+# 4. Settings: copy the template and fill in your keys
+copy .env.example .env
+notepad .env
+
+# 5. Folders for your files (both are git-ignored)
+mkdir input, output
 ```
 
-For a short run or another PDF, use one of these commands.
+If PowerShell blocks `Activate.ps1`, run
+`Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned` first,
+or call `.\.venv\Scripts\python.exe` directly instead of `python`.
+
+Check that everything is installed:
 
 ```powershell
-python main.py --pages 1-3,6 --dpi 120
-python main.py --input "D:\My Deeds\example.pdf"
+python -m unittest discover -s tests     # offline, no API calls
 ```
 
-Other local OCR models, same page files and reports, in their own folders:
+---
+
+## How to run
+
+Put your PDF in `input\`. All commands run from the project folder with the
+virtual environment active. The examples use `input\my deed.pdf`.
+
+### Option A: web viewer (easiest)
 
 ```powershell
-python main.py --engine glm --input "input\<pdf>"              # GLM-OCR 0.9B -> output/glm_ocr/
-python main.py --engine glm --input "input\<pdf>" --task table # tables only
-python qwen_ocr.py --input "input\<pdf>"           # Qwen3-VL 2B -> output/qwen_ocr/
+python web_app.py
 ```
 
-Send a GLM folder to OpenAI with `--input-dir "output\glm_ocr\<folder>"`.
+Open **http://127.0.0.1:8000**. Then:
 
-### Local web viewer
+1. **OCR tab:** upload a PDF, choose the model (PaddleOCR-VL, GLM-OCR or Qwen3-VL) and start OCR.
+   Each page's text is shown next to the scanned page; pages to check have a badge.
+2. **Send tab:** tick pages (or all), tick the upload box and send them to OpenAI.
+3. **Results tab:** one card per sale deed: seller → buyer, land, price,
+   government value and a "Please check" list.
+
+It listens on 127.0.0.1 only, runs one job at a time and remembers your view on refresh.
+Stop it with Ctrl+C. If port 8000 is busy:
 
 ```powershell
-python web_app.py   # then open http://127.0.0.1:8000
+Get-NetTCPConnection -LocalPort 8000 -State Listen | ForEach-Object { Stop-Process -Id $_.OwningProcess }
 ```
 
-[web_app.py](web_app.py) (FastAPI) and [web/index.html](web/index.html) give
-three tabs: upload a PDF (saved in `input/`, never overwriting; a same-named
-file becomes `name 2.pdf`), view it in the browser's PDF viewer, start PaddleOCR-VL,
-GLM-OCR or Qwen3-VL OCR on it, and read each page's OCR text next to the scanned page
-(rendered from the matching PDF in `input/`, e.g. folder `SALE DEED.3` ->
-`SALE DEED.pdf`); tick OCR pages and send them to OpenAI; view `final_output.json` and
-`conflicts.json` in plain words: a tile per sale deed (pages, price, items to
-check), then the chosen deed's seller → buyer, sale, land and government
-value, a "Please check" list, and technical details folded away. It listens on 127.0.0.1 only and
-starts the same `main.py` (Paddle or `--engine glm`) / `qwen_ocr.py` commands in the background, one run at
-a time (logs in `output/web_logs/`). Nothing is sent to OpenAI unless the upload
-box is ticked for that run. A partial selection is copied to
-`output/selected_pages/<folder> pages A-B` (original page numbers kept) and
-its result goes to `output/openai_only/<same name>`. `#send` or `#results` in
-the address opens that tab. The page remembers its choices in the browser
-(localStorage: tab, OCR model, folder, page, ticked pages, result run and deed),
-so a refresh opens the same view; a folder or run that no longer exists falls
-back to the first one.
+### Option B: terminal, full pipeline (3 commands)
 
-If activation is disabled, run `.\.venv\Scripts\python.exe main.py` directly.
-Page numbering starts at 1. Available resolutions are 120, 144, 180 and 240 DPI.
-The default is 240 DPI.
+```powershell
+# 1. OCR (local)
+python main.py --engine glm --input "input\my deed.pdf"
 
-## How the package works
+# 2. Deeds and fields (OpenAI, paid)
+python main.py --stage openai-only --input-dir "output\glm_ocr\my deed" --allow-openai-upload --free-usage-confirmed
 
-The CLI in [main.py](main.py) calls `paddle_ocr.pipeline.run()`, or
-`glm_ocr.pipeline.run()` with `--engine glm`. [glm_ocr/](glm_ocr/) has the
-same seven files as [paddle_ocr/](paddle_ocr/), with GLM's model and output
-folder (`config.py`), task prompts (`prompts.py`), regular model reloads
-(`ocr_engine.py`) and no label re-pairing (`text_processing.py` only tidies
-spacing, because GLM already writes `label : value` rows). Each file below
-lives in [paddle_ocr/](paddle_ocr/).
+# 3. GIS files + PostgreSQL
+python main.py --stage gis --load-db --input-dir "output\openai_only\my deed"
+```
 
-- `config.py` defines paths, rendering defaults and model settings.
-- `prompts.py` defines the OCR prompt.
-- `pdf_converter.py` selects pages and renders one image at a time.
-- `ocr_engine.py` warms up Ollama and streams text from the local model.
-- `image_processing.py` enhances contrast and splits difficult pages.
-- `text_processing.py` detects repetition and formats the transcript.
-- `pipeline.py` coordinates recognition, retries, timing and output.
+A repeated run never overwrites: it writes to `my deed.2`, `my deed.3` and so
+on. The console prints the folder it used; pass that folder to the next step.
 
-### How one page is processed
+### Stage 1 options: OCR
 
-1. PyMuPDF renders the requested page as a PIL image. The first page triggers
-   a one-time model warm-up. OCR uses the prompt `OCR:`, temperature 0, an
-   8192-token context and a 4096-token full-page generation limit.
-2. The engine watches the streamed response for repeated text and counting
-   loops. A nonempty normal completion is accepted immediately (`stop`).
-3. An empty or interrupted reading triggers a contrast-enhanced retry
-   (`enhanced`). If needed, the pipeline splits near a light horizontal row
-   and reads both halves with up to 3072 tokens each (`split`).
-4. If recovery fails, the longest available reading is marked `partial` and
-   carries an unreliable-text warning. No usable text gives `failed`. Length
-   alone cannot establish accuracy.
-5. The formatter can reconnect separated Delhi e-stamp and deed summary labels
-   with values when counts match. It also aligns inline rows and dotted columns.
-   Unfamiliar layouts may remain unformatted or pair incorrectly.
+```powershell
+# PaddleOCR-VL (default engine)         → output\my deed\
+python main.py --input "input\my deed.pdf"
+python main.py "input\my deed.pdf"                       # same, shorter
 
-## Results
+# GLM-OCR (recommended: faster, fewer failed pages) → output\glm_ocr\my deed\
+python main.py --engine glm --input "input\my deed.pdf"
+python main.py --engine glm --input "input\my deed.pdf" --fast         # skip the zoomed second reading
+python main.py --engine glm --input "input\my deed.pdf" --task table   # tables only
 
-Each page is saved immediately as formatted UTF-8 text in its own file.
-For example, `python main.py --pages 2,6` creates `output/SALE DEED/page_002.txt`
-and `output/SALE DEED/page_006.txt` on the first run. The filename preserves
-the PDF page number. Partial readings retain their warning and empty pages
-contain `[No text recognized]`. Each subsequent run uses a fresh folder
-such as `output/SALE DEED.2/`. The console prints the folder path.
+# Qwen3-VL 2B                           → output\qwen_ocr\my deed\
+python qwen_ocr.py --input "input\my deed.pdf"
 
-After the selected pages finish, the pipeline writes formatted text (`.txt`),
-raw OCR (`.raw.txt`), per-page statistics (`.timings.csv`) and, when needed,
-review notes (`.review.txt`). Repeat runs use numbered filenames.
-Check important fields against the scan even when recognition finishes normally.
+# Any engine: some pages or a lower resolution (120, 144, 180, 240 DPI; default 240)
+python main.py --engine glm --input "input\my deed.pdf" --pages 1-10
+python main.py --engine glm --input "input\my deed.pdf" --pages 6,18,20 --dpi 180
+```
 
-Raw pages are separated by form feeds. The formatted file adds page headings.
-The CSV records page, seconds, character count and result. Timings measure
-recognition including retries, excluding PDF rendering and model warm-up.
-If interrupted, completed page files remain available. Combined files are
-written only at the end. Use `--pages` to process remaining pages in a new
-folder. Runs do not automatically resume or merge.
+With no `--input`, the default PDF is `input\SALE DEED.pdf`.
+Pages that still fail after retries are marked `[UNRELIABLE OCR …]` or
+`[No text recognized]`; GLM also writes `review.txt` with numbers to check.
 
-## OpenAI-only segmentation and extraction
+Typical speed on a 4 GB GPU: GLM ≈ 13 s/page, PaddleOCR-VL ≈ 25 s/page,
+Qwen3-VL ≈ 56 s/page.
 
-Use the project virtual environment. Keep the key in the private root `.env`
-or environment variable `OPENAI_API_KEY`. Never paste it into chat or source.
-Optional `OPENAI_MODEL` defaults to `gpt-4.1-mini`. The model must support
-Structured Outputs via the Responses API. Review the [prompt](deed_processing/prompts.py).
+### Stage 2 options: OpenAI
 
-**Live operation is gated.** The OpenAI API can incur costs. Stop unless
-free use with no paid overage has been independently confirmed. The flags
-are operator attestations and cannot enforce a billing cap. They are required
-only after explicit approval to send the page text to OpenAI. The client
-sets `store=False`, a 120-second timeout and no automatic retries. No local
-GPU or Kaggle job is involved. Treat all outputs as private.
+```powershell
+# Normal run on an OCR folder → output\openai_only\<folder name>\
+python main.py --stage openai-only --input-dir "output\glm_ocr\my deed" --allow-openai-upload --free-usage-confirmed
 
-### How it works
+# Choose the result folder yourself
+python main.py --stage openai-only --input-dir "output\glm_ocr\my deed" --output-dir "output\openai_only\test 1" --allow-openai-upload --free-usage-confirmed
 
-Command (authorized runs with confirmed free usage only):
-`python main.py --stage openai-only --allow-openai-upload --free-usage-confirmed`.
-Each run creates a fresh directory under `output/openai_only/`. No automatic
-retries. A run stopped by an API error can continue with
-`--resume <that result folder>` and the same `--input-dir`: saved batches are
-reused and only the missing ones are sent. Do not repeat uploads without
-fresh permission.
+# Continue a run stopped by an error (saved batches are reused, only missing ones are sent)
+python main.py --stage openai-only --input-dir "output\glm_ocr\my deed" --resume "output\openai_only\my deed" --allow-openai-upload --free-usage-confirmed
+```
 
-Current design (owner's choice, 2026-12-18; checked 2026-12-26): rolling
-batches do everything.
-- [pipeline.py](deed_processing/pipeline.py) sends `OPENAI_BATCH_SIZE` new pages
-  (default 20) per request, plus the previous batch's last `OPENAI_OVERLAP`
-  pages (default 3). `previous_result` carries the open deed in full and
-  only the pages, certificate and registration numbers of earlier deeds, so
-  that a repeated number (copy, reference) is not taken for a new deed.
-  Requests run one after another: 4 for a 78-page PDF, about 50-55 s.
-- Each answer returns a decision per target page (evidence first, then
-  identity_test, NEW_DEED / SAME_DEED / UNCERTAIN by rules R1-R6) and only
-  the open deed and new deeds (why_new_deed, signals, checklist, 15 fields,
-  conflicts, doubts). `merge_deeds` keeps closed deeds unchanged.
-- [validation.py](deed_processing/validation.py) then works inside each deed's
-  own pages only: drops conflict values not printed on their page or written
-  the same way (amounts also in English or Hindi words), drops an amount
-  conflict value that is another amount field of the same deed
-  (`other_amounts`), removes from `khasra_number` a reading the model listed
-  in a khasra conflict but did not use (`drop_conflict_khasras`, noted in
-  doubts), adds khasra and certificate-variant checks, and cleans
-  registration numbers. It also checks printed amounts and can correct a
-  factor of 10 or 100 when exactly one candidate matches.
-- Sellers and buyers are `{name, represented_by}`: each real party once, its
-  signing director or attorney separately (`schemas.SaleFields`).
-- Outputs: `batch_NN.json`, `final_output.json` (one "NEW SALE DEED N" block
-  per deed) and `conflicts.json`.
-- History in short: runs 6-9 (10-page batches) taught the current rules:
-  facts never decide, only stamp front, cover sheet or title pages start a
-  deed, numbers only from the page's own text, new deeds start empty. The
-  two-pass design and the joint mode are in the first Git commit.
+The two flags are required on purpose: they confirm that you allow the deed
+text to be sent to OpenAI and that you accept the cost. Model, reasoning
+effort, batch size and overlap come from `.env` (see below).
 
-### Offline checks
+### Stage 3 options: GIS and PostgreSQL
+
+```powershell
+# GIS files only (no database)
+python main.py --stage gis --input-dir "output\openai_only\my deed"
+
+# GIS files + load into PostgreSQL (database is created if missing)
+python main.py --stage gis --load-db --input-dir "output\openai_only\my deed"
+```
+
+Loading the same PDF again replaces its rows; it never adds copies.
+Then, in pgAdmin or `psql`:
+
+```sql
+SELECT * FROM sale_deeds ORDER BY source_document, deed_number;
+SELECT * FROM conflicts  WHERE found_by = 'model';     -- skip Python's khasra flags
+SELECT source_document, deed_number, village, selling_price, review_status, conflict_count
+FROM sale_deeds WHERE review_status = 'needs_review';
+```
+
+| Table | One row per | Main columns |
+|---|---|---|
+| `sale_deeds` | sale deed | all fields above (names and khasra as text arrays), pages, state, tehsil, area_sqm, registration and certificate numbers, parcels (jsonb), review status, doubts, `geom` (empty until a khasra map is joined) |
+| `conflicts` | conflicting value | deed, field, value, page, used value, reason, found_by (`model` or `python`) |
+| `spatial_ref_sys` | — | created by PostGIS itself |
+
+### Tests
 
 ```powershell
 python -m unittest discover -s tests
 ```
 
-38 tests passed on 2026-12-28. They use fictional data and a fake model, so
-they check the code path, not transaction accuracy.
+Offline, with fictional data and a fake model: they check the code paths,
+not real extraction accuracy.
 
-## OCR evidence and open work
+---
+
+## Output files
+
+```text
+output\
+├── glm_ocr\my deed\                 Stage 1 (GLM); PaddleOCR writes to output\my deed\
+│   ├── page_001.txt …               OCR text, one file per PDF page
+│   └── review.txt                   numbers the zoomed reading saw differently
+├── openai_only\my deed\             Stage 2
+│   ├── batch_01.json …              raw model answer per batch (page decisions)
+│   ├── final_output.json            NEW SALE DEED 1, 2, … with all fields
+│   ├── conflicts.json               values to check, with pages and reasons
+│   ├── gis_output.json              Stage 3: normalised records
+│   └── gis_output.geojson           Stage 3: map layer (no names or addresses)
+└── web_logs\                        logs of runs started from the web viewer
+```
+
+---
+
+## Project layout
+
+```text
+main.py                  single entry point: --stage ocr | openai-only | gis
+web_app.py, web/         local FastAPI viewer (index.html)
+qwen_ocr.py              Qwen3-VL OCR, reuses paddle_ocr/
+paddle_ocr/              Stage 1, PaddleOCR-VL
+  config.py              paths, DPI, model, token limits
+  prompts.py             OCR prompt
+  pdf_converter.py       page selection and rendering
+  ocr_engine.py          Ollama calls and streaming
+  image_processing.py    contrast and page split for retries
+  text_processing.py     loop detection and formatting
+  pipeline.py            per-page loop, retries, saving
+glm_ocr/                 Stage 1, GLM-OCR (same seven files, plus zoomed second reading)
+deed_processing/         Stage 2, OpenAI
+  config.py              .env settings, batch size, overlap, reasoning effort
+  client.py              OpenAI requests (Structured Outputs) and LangSmith tracing
+  pages.py               reading page files, batch windows, safe saving
+  prompts.py             the instructions sent to the model
+  schemas.py             Pydantic answer schema
+  context.py             what each batch carries forward
+  merger.py              joining deeds across batches
+  validation.py          Python checks on each deed's own pages
+  reports.py             final ranges, final_output.json, conflicts.json
+  pipeline.py            batch loop and resume
+gis_export/              Stage 3
+  normalize.py           khasra split, units to sq m, village key, GeoJSON
+  database.py            PostgreSQL schema and loading
+  export.py              writes the GIS files, optionally loads the database
+tests/                   offline tests (fictional data)
+.env.example             settings template
+ARCHITECTURE.md          code walkthrough
+```
+
+---
+
+## Configuration (.env)
+
+Copy `.env.example` to `.env`. Never commit `.env`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPENAI_API_KEY` | — | Required for Stage 2 |
+| `OPENAI_MODEL` | `gpt-4.1-mini` | Any model with Structured Outputs |
+| `OPENAI_REASONING_EFFORT` | model default | `low`, `medium`, `high` for reasoning models. `low` was fastest with the same accuracy in tests |
+| `OPENAI_BATCH_SIZE` | `20` | New pages per request |
+| `OPENAI_OVERLAP` | `3` | Pages of the previous batch shown again |
+| `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`, `LANGSMITH_ENDPOINT` | off | Optional tracing |
+| `LANGSMITH_HIDE_INPUTS`, `LANGSMITH_HIDE_OUTPUTS` | — | Set to `true` to keep deed text out of LangSmith |
+| `DATABASE_URL` | — | `postgresql://<user>:<password>@localhost:5432/sale_deeds`, for `--load-db` |
+
+---
+
+## Accuracy, cost and limits
+
+Measured on three private test PDFs (78, 58 and 114 pages, 15 deeds), checked by hand against the OCR text:
+
+- Deed boundaries correct for all deeds that are real sale deeds; one PDF had
+  two Agreements to Sell attached to the deed before them (known limit).
+- Stage 2 takes about 50–90 s per PDF and costs about ₹1–2 with
+  `gpt-6-luna` at low reasoning effort (prompt caching on).
+- The Python amount check caught and corrected a 10× price slip the model made.
+
+Known limits:
+
+- OCR can misread handwriting and faint numbers; always check `conflicts.json` and `review.txt` against the scan.
+- No field yet for urban or industrial area (sq m, plot number, built-up area).
+- Area in sq m is converted only for Delhi (1 acre = 4.8 bigha = 96 biswa).
+- Tehsil only when printed in the property address; district is not extracted.
+- `geom` stays empty until a cadastral (khasra) map is loaded and joined.
+- The Python khasra check also flags khasra numbers from addresses and ownership history (false positives).
+
+---
+
+## Privacy
+
+- `input/`, `output/` and `.env` are git-ignored. Do not commit deeds, OCR text or results.
+- Stage 1 and Stage 3 run fully on your computer.
+- Stage 2 sends the OCR text to OpenAI (`store=False`). LangSmith, when enabled,
+  also receives it unless `LANGSMITH_HIDE_INPUTS/OUTPUTS=true`.
+- The GeoJSON map layer leaves out names and addresses.
+- Tests use fictional data only.
+
+---
+
+<a id="maintainer-notes"></a>
+## Maintainer notes and change history
+
+Kept for the project owner and future maintainers. See [AGENTS.md](AGENTS.md).
+
+### Working rules
+
+- Keep scans and results local by default. Never include deed contents or
+  secrets in project documentation. Avoid unnecessary model downloads.
+- Ask and wait for explicit permission before uploading files or consuming
+  cloud GPU resources, including notebook pushes, reruns and retries. Identify
+  files, destination, hardware and runtime limit.
+- Never use paid resources without confirming the cost first. For approved
+  cloud GPU experiments prefer private Kaggle T4 x 2 notebooks, internet off by
+  default, bounded runtime and verified shutdown.
+- Keep one entry point (`main.py`) and a small set of modules. Update this
+  README with every change: dated entry below, decisions, checks, open issues.
+
+### Open issues and next steps
+
+- Installed Ollama 0.40.26 on the owner's PC lost its CUDA files in an
+  interrupted update (CPU-only). Reinstall from ollama.com/download.
+- Proposed, not built: `OTHER_DOCUMENT` page relationship (Agreement to Sell,
+  GPA, lease), circle-rate unit rule, khasra check that ignores addresses and
+  ownership history, fields for urban/industrial area and plot number.
+- GIS: join `sale_deeds` to a cadastral (khasra) map to fill `geom`.
+
+### Historical PaddleOCR evidence (first 78-page PDF)
 
 Both 240 DPI runs below predate the modular refactor. Counts come from
 `output/SALE DEED.pdf.240dpi.timings.csv` and the corresponding
@@ -250,8 +430,14 @@ against their scans and saved readings at the same DPI. Use pages 1, 4 and 55
 to check for regressions. Record which errors changed before deciding whether
 to rerun all pages. No OCR accuracy benchmark has been established.
 
-## Change history
+### Change history
 
+- 2026-12-29 - README rewritten for GitHub readers: what it does, pipeline
+  diagram, extracted fields, requirements, setup, every way to run (web
+  viewer, three-command pipeline, all OCR/OpenAI/GIS options, tests),
+  outputs, layout, .env table, accuracy and privacy. Maintainer rules,
+  evidence and this history moved to the end. ARCHITECTURE.md updated to
+  the three stages (GLM engine, PostgreSQL two-table layout).
 - 2026-12-29 - Prepared for GitHub: added `.env.example` (setting names only,
   no values; LangSmith inputs and outputs hidden by default) and replaced the
   real village name in the GIS tests with a fictional one. Checked: no API

@@ -1,47 +1,47 @@
 # How a scanned page becomes a sale deed record
 
-Source walkthrough, 28 December 2026. All examples below are illustrative.
-Start in [main.py](main.py). One invocation runs **one stage**. The numbered
-text files connect the two stages, so you can reuse OCR when studying extraction.
+Source walkthrough, updated 29 December 2026. All examples are illustrative.
+For setup and commands see [README.md](README.md).
+
+Start in [main.py](main.py). One invocation runs **one stage**. Files on disk
+connect the stages, so any stage can be rerun without repeating the others.
 
 ```text
-                         main.py
-                            |
-             Which --stage did you select?
-              /                          \
-      ocr (default)                   openai-only
-          |                                |
-      Input PDF                   Existing page_NNN.txt files
-          |                                |
-      Render page                      Sort by page number
-          |                                |
-      Local PaddleOCR via Ollama       Build a batch <-------------+
-          |                                |                       |
-      Recover difficult scans          One OpenAI request          |
-          |                            /                \          |
-      Format and save             Page decisions    Deed records    |
-          |                            \                /          |
-      page_NNN.txt                     Parse and save batch JSON    |
-      + combined reports                   |                       |
-                                       Merge batch records         |
-                                           |                       |
-                                       More pages? -- yes ---------+
-                                           | no
-                                       Check fields and compute ranges
-                                           |
-                                       final_output.json + conflicts.json
+                                 main.py  --stage ?
+             ┌──────────────────────────┼──────────────────────────────┐
+        ocr (default)               openai-only                        gis
+             │                          │                               │
+        Input PDF              page_NNN.txt folder             final_output.json
+             │                          │                    + conflicts.json
+   --engine paddle | glm        Sort by page number                     │
+   (qwen_ocr.py: Qwen3-VL)              │                     normalize.py: khasra
+             │                  Build a batch <──────────┐    split, sq m, village key
+        Render page (240 DPI)          │                 │              │
+             │                  One OpenAI request       │     gis_output.json
+        Local model via Ollama  (Structured Outputs)     │     gis_output.geojson
+             │                    /           \          │              │
+        Loop / cut-off check   Page         Deed         │       --load-db?
+        retry: contrast,       decisions    records      │              │
+        then split in two         \           /          │     PostgreSQL + PostGIS
+             │                  Save batch_NN.json       │     sale_deeds, conflicts
+        (GLM: zoomed second           │                  │
+         reading of land numbers) Merge into deeds        │
+             │                        │                  │
+        page_NNN.txt            More pages? ── yes ──────┘
+        (+ review.txt for GLM)        │ no
+                                Ranges + Python validation
+                                (each deed's own pages)
+                                      │
+                         final_output.json + conflicts.json
 ```
+
+[web_app.py](web_app.py) is a local FastAPI viewer. It starts the same
+`main.py` / `qwen_ocr.py` commands in the background, one at a time, and reads
+their output files. It never talks to OpenAI by itself.
 
 **Three terms to keep separate.** A page is one PDF page. A batch is a group
 of pages sent together. A deed is one sale transaction. A deed can span
 several batches, and a single batch can contain multiple deeds.
-
-**Third stage, GIS (`--stage gis`).** [gis_export/](gis_export/) reads
-`final_output.json` and writes `gis_output.json` and `gis_output.geojson`;
-`--load-db` loads two PostgreSQL/PostGIS tables: `sale_deeds` (one row per
-deed, all fields) and `conflicts` (one row per conflicting value). `normalize.py` turns fields into records (khasra split, units to
-sq m, village key), `database.py` holds the SQL, `export.py` connects them.
-No LLM; geometry stays null until a khasra map is joined.
 
 ## 1. Follow the entry point
 
@@ -51,7 +51,9 @@ No LLM; geometry stays null until a khasra map is joined.
 | Selection | Function called | What it reads |
 |---|---|---|
 | Default or `--stage ocr` | [pipeline.run](paddle_ocr/pipeline.py) | PDF, optional page selection and DPI |
-| `--stage openai-only` | [run_fresh](deed_processing/pipeline.py) | Folder of existing OCR pages |
+| `--engine glm` | [glm_ocr.pipeline.run](glm_ocr/pipeline.py) | Same as above, GLM-OCR model |
+| `--stage openai-only` | [run_fresh](deed_processing/pipeline.py) (or `load_saved` with `--resume`) | Folder of existing OCR pages |
+| `--stage gis` | [gis_export.export.run](gis_export/export.py) | An openai_only result folder |
 
 The default OpenAI input is `output/SALE DEED/`. A second OCR run may
 produce `output/SALE DEED.2/`. Use `--input-dir` to select that folder.
@@ -292,7 +294,26 @@ appears in the OCR or whether every page was classified exactly once.
    reason, signals, checklist, fields and doubts. `print_summary()` prints
    a short summary. Look in the batch files for individual page decisions.
 
-## 7. Trace a problem
+## 7. GIS export and the database
+
+[gis_export/](gis_export/) needs no LLM and no network except the local database.
+
+| File | What it does |
+|---|---|
+| [normalize.py](gis_export/normalize.py) | `deed_record()` turns one deed into a GIS record: `deed_id` (first stamp certificate), state and tehsil found in the address, village name and `village_key`, parties, `parse_khasra()` (splits `12 & 13 (2-00)` into parcels, reads `(a-b)` as bigha-biswa, `min` as partial, sq yd/sq m in brackets), area in sq m (Delhi: 1 acre = 4.8 bigha = 96 biswa), money, review status. `geojson()` builds the map layer without names or addresses |
+| [database.py](gis_export/database.py) | `connect()` reads `DATABASE_URL` from `.env` and creates the database if missing. `SCHEMA` creates the PostGIS extension and two tables. `deed_row()` and `conflict_rows()` build the rows; `load()` upserts by `deed_id`, removes deeds of the same PDF that no longer exist and keeps a joined `geom` |
+| [export.py](gis_export/export.py) | Reads `final_output.json`, writes the two GIS files, prints one line per deed and calls `load()` with `conflicts.json` when `--load-db` is given |
+
+```text
+sale_deeds   one row per deed: the 14 fields (names, khasra as text[]), pages,
+             state, tehsil, area_sqm, registration and certificate numbers,
+             parcels jsonb, review_status, conflict_count, doubts,
+             geom MultiPolygon 4326 (empty until a khasra map is joined)
+conflicts    one row per conflicting value: deed_id, field, value, page,
+             used_value, reason, found_by (model / python)
+```
+
+## 8. Trace a problem
 
 | Symptom | Where to look first |
 |---|---|
@@ -302,6 +323,8 @@ appears in the OCR or whether every page was classified exactly once.
 | A field changes later | Compare the same deed number across consecutive batch files. A later answer can overwrite it |
 | Wrong final range | Compare starts with `reports.py`. The last end uses the highest selected page. Gaps still count toward range lengths |
 | Request fails | Check the last saved batch. Use `--resume` with the original input and saved folder after authorization |
+| Missing or odd database row | `gis_output.json` in the result folder, then `normalize.deed_record()` and `database.deed_row()` |
+| GLM number changed on a page | The folder's `review.txt`, then `glm_ocr/text_processing.use_second_numbers()` |
 
 **Known limits.** Shared pages cannot be represented precisely by the final
 non-overlapping ranges. Resume compares page numbers only. Use the same OCR
@@ -310,7 +333,8 @@ and response content to a separate service.
 
 **Supporting files.** Each package's `__init__.py` marks the package.
 [requirements.txt](requirements.txt) lists PyMuPDF for rendering, Pillow for
-images, OpenAI for transport, Pydantic for schemas and python-dotenv for
-settings. [tests/test_openai_only.py](tests/test_openai_only.py) uses
-fictional inputs to exercise batching, omitted records, party structure
-and prompt expectations. It cannot measure real deed extraction accuracy.
+images, OpenAI for transport, Pydantic for schemas, python-dotenv for
+settings, LangSmith for optional tracing, FastAPI and Uvicorn for the web
+viewer and psycopg for PostgreSQL. [tests/test_openai_only.py](tests/test_openai_only.py) uses
+fictional inputs to exercise batching, omitted records, party structure,
+prompt expectations, the amount check, the GLM second reading and the GIS rows. It cannot measure real deed extraction accuracy.
